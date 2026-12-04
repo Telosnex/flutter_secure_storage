@@ -3,8 +3,10 @@ package com.it_nomads.fluttersecurestorage.ciphers;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
+import com.it_nomads.fluttersecurestorage.DurablePrefs;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
+import java.io.IOException;
 
 import java.security.Key;
 import java.security.SecureRandom;
@@ -57,15 +59,15 @@ public class StorageCipherImplementationAES23 implements StorageCipher {
 
         SharedPreferences.Editor editor = preferences.edit();
         editor.putString(KEYSTORE_IV_NAME, Base64.encodeToString(newEncryptedAppKey, Base64.DEFAULT));
-        editor.apply();
+        DurablePrefs.commit(editor, "app key");
 
         return secretKey;
     }
 
     @Override
-    public void deleteKey(Context context) {
+    public void deleteKey(Context context) throws IOException {
         SharedPreferences preferences = context.getSharedPreferences(keyStoragePrefsName, Context.MODE_PRIVATE);
-        preferences.edit().remove(KEYSTORE_IV_NAME).apply();
+        DurablePrefs.commit(preferences.edit().remove(KEYSTORE_IV_NAME), "app key delete");
     }
 
     protected Cipher getCipher() throws Exception {

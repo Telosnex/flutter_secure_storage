@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
 import android.util.Log;
+import com.it_nomads.fluttersecurestorage.DurablePrefs;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
 
@@ -99,10 +100,9 @@ public final class LegacyNamespaceKeyRecovery {
 
             byte[] rewrapped = keyCiphers.forConfig(targetConfig).wrap(aesKey);
 
-            target.edit()
+            DurablePrefs.commit(target.edit()
                     .putString(StorageCipherImplementationGCM.WRAPPED_KEY_PREF,
-                            Base64.encodeToString(rewrapped, Base64.DEFAULT))
-                    .apply();
+                            Base64.encodeToString(rewrapped, Base64.DEFAULT)), "moved wrapped key");
 
             Log.i(TAG, "Moved wrapped key for namespace '" + name + "'");
             return true;

@@ -11,8 +11,10 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
+import com.it_nomads.fluttersecurestorage.DurablePrefs;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
+import java.io.IOException;
 
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
@@ -84,7 +86,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
         ks.deleteEntry(keyAlias);
 
         SharedPreferences preferences = context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE);
-        preferences.edit().remove(SHARED_PREFERENCES_KEY).apply();
+        DurablePrefs.commit(preferences.edit().remove(SHARED_PREFERENCES_KEY), "key IV delete");
     }
 
     @Override
@@ -96,7 +98,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
         return getEncryptionCipher(context, key);
     }
 
-    public Cipher getEncryptionCipher(Context context, Key key) throws NoSuchPaddingException, NoSuchAlgorithmException, InvalidAlgorithmParameterException, InvalidKeyException {
+    public Cipher getEncryptionCipher(Context context, Key key) throws NoSuchPaddingException, NoSuchAlgorithmException, InvalidAlgorithmParameterException, InvalidKeyException, IOException {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         SharedPreferences preferences = context.getSharedPreferences(config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE);
         String ivBase64 = preferences.getString(SHARED_PREFERENCES_KEY, null);
@@ -113,7 +115,7 @@ class KeyCipherImplementationAES23 implements KeyCipher {
             byte[] iv = cipher.getIV();
             SharedPreferences.Editor editor = preferences.edit();
             editor.putString(SHARED_PREFERENCES_KEY, Base64.encodeToString(iv, Base64.DEFAULT));
-            editor.apply();
+            DurablePrefs.commit(editor, "key IV");
         }
 
         return cipher;
