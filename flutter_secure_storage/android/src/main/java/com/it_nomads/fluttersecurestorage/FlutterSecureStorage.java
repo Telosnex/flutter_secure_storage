@@ -19,6 +19,7 @@ import com.it_nomads.fluttersecurestorage.ciphers.KeyCipherAlgorithm;
 import com.it_nomads.fluttersecurestorage.ciphers.LegacyNamespaceKeyRecovery;
 import com.it_nomads.fluttersecurestorage.ciphers.StorageCipher;
 import com.it_nomads.fluttersecurestorage.ciphers.StorageCipherFactory;
+import java.io.IOException;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -160,7 +161,7 @@ public class FlutterSecureStorage {
         SharedPreferences.Editor editor = preferences.edit();
         byte[] result = cipher.encrypt(value.getBytes(charset));
         editor.putString(key, Base64.encodeToString(result, 0));
-        editor.apply();
+        DurablePrefs.commit(editor, "write");
     }
 
     /**
@@ -225,20 +226,20 @@ public class FlutterSecureStorage {
         }
     }
 
-    public void delete(String key) {
+    public void delete(String key) throws IOException {
         SharedPreferences.Editor editor = preferences.edit();
         editor.remove(key);
-        editor.apply();
+        DurablePrefs.commit(editor, "delete");
     }
 
-    public void deleteAll() {
+    public void deleteAll() throws IOException {
         SharedPreferences.Editor editor = preferences.edit();
         for (String key : preferences.getAll().keySet()) {
             if (key.contains(config.getSharedPreferencesKeyPrefix())) {
                 editor.remove(key);
             }
         }
-        editor.apply();
+        DurablePrefs.commit(editor, "deleteAll");
     }
 
     public void initialize(FlutterSecureStorageConfig config, SecurePreferencesCallback<Void> callback) {
@@ -1103,7 +1104,7 @@ public class FlutterSecureStorage {
                     dataEditor.remove(key);
                 }
             }
-            dataEditor.apply();
+            DurablePrefs.commit(dataEditor, "data cleanup");
             Log.d(TAG, "Deleted all encrypted data");
 
             // Delete stored wrapped keys
@@ -1111,7 +1112,7 @@ public class FlutterSecureStorage {
                     config.getEffectiveKeyStoragePrefsName(),
                     Context.MODE_PRIVATE
             );
-            keyPrefs.edit().clear().apply();
+            DurablePrefs.commit(keyPrefs.edit().clear(), "wrapped key cleanup");
 
             Log.d(TAG, "Deleted wrapped keys from SharedPreferences");
 
@@ -1119,7 +1120,7 @@ public class FlutterSecureStorage {
             // Update algorithm markers to current algorithm
             SharedPreferences.Editor editor = configSource.edit();
             storageCipherFactory.storeCurrentAlgorithms(editor);
-            editor.apply();
+            DurablePrefs.commit(editor, "algorithm markers");
             Log.d(TAG, "Updated algorithm markers to current");
 
             Log.w(TAG, "All data deleted. Reinitializing with new algorithm...");

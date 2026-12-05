@@ -3,6 +3,7 @@ package com.it_nomads.fluttersecurestorage.ciphers;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
+import com.it_nomads.fluttersecurestorage.DurablePrefs;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
 
@@ -63,9 +64,9 @@ public final class BiometricNamespaceKeyRecovery {
         SharedPreferences prefs = context.getSharedPreferences(
                 config.getEffectiveKeyStoragePrefsName(), Context.MODE_PRIVATE);
         byte[] encrypted = authenticatedCipher.doFinal(appKey);
-        prefs.edit()
-                .putString(StorageCipherImplementationAES23.APP_KEY_PREF, Base64.encodeToString(encrypted, Base64.DEFAULT))
-                .apply();
+        DurablePrefs.commit(prefs.edit()
+                .putString(StorageCipherImplementationAES23.APP_KEY_PREF, Base64.encodeToString(encrypted, Base64.DEFAULT)),
+                "moved app key");
     }
 
     private static boolean hasAppKey(SharedPreferences prefs) {

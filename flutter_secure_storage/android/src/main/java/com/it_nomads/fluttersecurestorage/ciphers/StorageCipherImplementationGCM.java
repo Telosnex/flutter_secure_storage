@@ -3,8 +3,10 @@ package com.it_nomads.fluttersecurestorage.ciphers;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Base64;
+import com.it_nomads.fluttersecurestorage.DurablePrefs;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
+import java.io.IOException;
 
 import java.security.Key;
 import java.security.SecureRandom;
@@ -51,13 +53,13 @@ public class StorageCipherImplementationGCM implements StorageCipher {
 
         byte[] encryptedKey = rsaCipher.wrap(secretKey);
         editor.putString(SHARED_PREFERENCES_KEY, Base64.encodeToString(encryptedKey, Base64.DEFAULT));
-        editor.apply();
+        DurablePrefs.commit(editor, "wrapped key");
     }
 
     @Override
-    public void deleteKey(Context context) {
+    public void deleteKey(Context context) throws IOException {
         SharedPreferences preferences = context.getSharedPreferences(keyStoragePrefsName, Context.MODE_PRIVATE);
-        preferences.edit().remove(SHARED_PREFERENCES_KEY).apply();
+        DurablePrefs.commit(preferences.edit().remove(SHARED_PREFERENCES_KEY), "wrapped key delete");
     }
 
     protected Cipher getCipher() throws Exception {

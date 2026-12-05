@@ -288,7 +288,10 @@ class DpapiJsonFileMapStorage extends MapStorage {
   /// Returns:
   /// - A [FutureOr] resolving to the file path as a string.
   FutureOr<String> _getJsonFilePath() =>
-      _jsonFilePath ??= _resolveJsonFilePath();
+      _jsonFilePath ??= _resolveJsonFilePath().then((resolved) async {
+        await cleanStaleTempFiles(File(resolved));
+        return resolved;
+      });
 
   /// The resolved file path, for tests.
   @visibleForTesting
@@ -334,6 +337,193 @@ class DpapiJsonFileMapStorage extends MapStorage {
       await tmp.rename(local.path);
     }
     await roaming.delete();
+  }
+
+  /// Temp files older than this are left over from a crash and deleted.
+  ///
+  /// Younger ones can belong to a save in progress in another process.
+  @visibleForTesting
+  static const staleTempAge = Duration(minutes: 10);
+
+  /// How many quarantined unreadable files are kept, newest first.
+  @visibleForTesting
+  static const keptCorruptFiles = 3;
+
+  static int _tempCounter = 0;
+
+  /// Writes [bytes] to [target] so that a crash or power loss at any point
+  /// leaves either the old file or the new one, never an empty or partial
+  /// file.
+  ///
+  /// The bytes go to a uniquely named temp file in the same directory, which
+  /// is flushed to disk and then renamed over [target] in one step with
+  /// [replace]. Writing [target] in place would truncate it first, so a kill
+  /// during the write would leave an empty or partial file that [load] cannot
+  /// decrypt.
+  @visibleForTesting
+  static Future<void> writeAtomically(
+    File target,
+    List<int> bytes, {
+    void Function(String source, String target) replace = replaceFile,
+    Future<void> Function(Duration) delay = Future.delayed,
+  }) async {
+    final temp = File(
+      '${target.path}.$pid.${DateTime.now().microsecondsSinceEpoch}'
+      '.${_tempCounter++}.tmp',
+    );
+    try {
+      for (var attempt = 1;; attempt++) {
+        try {
+          await target.parent.create(recursive: true);
+          await temp.writeAsBytes(bytes, flush: true);
+          break;
+        } on FileSystemException catch (e) {
+          // Another process can delete the directory between create and
+          // write. Retry a few times, then give up.
+          if (attempt >= 3) rethrow;
+          debugPrint('Writing ${temp.path} failed, retrying. $e');
+        }
+      }
+      await _replaceWithRetry(temp.path, target.path, replace, delay);
+    } on Object {
+      try {
+        if (temp.existsSync()) await temp.delete();
+      } on FileSystemException catch (e) {
+        debugPrint('Deleting ${temp.path} failed. $e');
+      }
+      rethrow;
+    }
+  }
+
+  /// Retries [replace] while the target is briefly locked, for example by a
+  /// reader in another app instance or by antivirus software.
+  static Future<void> _replaceWithRetry(
+    String source,
+    String target,
+    void Function(String source, String target) replace,
+    Future<void> Function(Duration) delay,
+  ) async {
+    const attempts = 8;
+    for (var attempt = 1;; attempt++) {
+      try {
+        replace(source, target);
+        return;
+      } on Object catch (e) {
+        if (attempt >= attempts || !_isTransientReplaceError(e)) rethrow;
+        debugPrint('Replacing $target failed, retrying. $e');
+        await delay(Duration(milliseconds: 10 << attempt));
+      }
+    }
+  }
+
+  static bool _isTransientReplaceError(Object e) {
+    if (e is WindowsException) {
+      return e.hr == ERROR_ACCESS_DENIED.toHRESULT() ||
+          e.hr == ERROR_SHARING_VIOLATION.toHRESULT() ||
+          e.hr == ERROR_LOCK_VIOLATION.toHRESULT();
+    }
+    return e is FileSystemException;
+  }
+
+  /// Renames [source] over [target] in one step, replacing [target] if it
+  /// exists.
+  ///
+  /// On Windows this is MoveFileEx with MOVEFILE_REPLACE_EXISTING and
+  /// MOVEFILE_WRITE_THROUGH, which does not return until the rename is on
+  /// disk. Both files are in the same directory, so NTFS renames them in one
+  /// metadata operation. Elsewhere, for tests, it is a POSIX rename, which is
+  /// also atomic.
+  @visibleForTesting
+  static void replaceFile(String source, String target) {
+    if (!Platform.isWindows) {
+      File(source).renameSync(target);
+      return;
+    }
+    using((alloc) {
+      final Win32Result(value: moved, error: moveError) = MoveFileEx(
+        PCWSTR(source.toNativeUtf16(allocator: alloc)),
+        PCWSTR(target.toNativeUtf16(allocator: alloc)),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+      );
+      if (!moved) {
+        throw WindowsException(
+          moveError.toHRESULT(),
+          message: 'Failure on MoveFileEx()',
+        );
+      }
+    });
+  }
+
+  /// Deletes temp files next to [target] that a crashed save left behind.
+  @visibleForTesting
+  static Future<void> cleanStaleTempFiles(
+    File target, {
+    DateTime? now,
+  }) async {
+    final cutoff = (now ?? DateTime.now()).subtract(staleTempAge);
+    final prefix = '${path.basename(target.path)}.';
+    try {
+      if (!target.parent.existsSync()) return;
+      for (final entity in target.parent.listSync(followLinks: false)) {
+        final name = path.basename(entity.path);
+        if (entity is! File ||
+            !name.startsWith(prefix) ||
+            !name.endsWith('.tmp')) {
+          continue;
+        }
+        try {
+          if (entity.lastModifiedSync().isBefore(cutoff)) {
+            await entity.delete();
+          }
+        } on FileSystemException catch (e) {
+          debugPrint('Deleting stale ${entity.path} failed. $e');
+        }
+      }
+    } on FileSystemException catch (e) {
+      debugPrint('Listing ${target.parent.path} failed. $e');
+    }
+  }
+
+  /// Moves an unreadable [file] aside instead of deleting it, so that its
+  /// bytes are not lost if the failure was not permanent, and keeps only the
+  /// newest [keptCorruptFiles] such files.
+  ///
+  /// The next load then starts empty, as it did when the file was deleted.
+  @visibleForTesting
+  static Future<void> quarantineCorruptFile(File file, {DateTime? now}) async {
+    final stamp = (now ?? DateTime.now()).toUtc().microsecondsSinceEpoch;
+    final aside = '${file.path}.corrupt-$stamp';
+    try {
+      await file.rename(aside);
+      debugPrint('Moved unreadable ${file.path} to $aside');
+    } on FileSystemException catch (e) {
+      debugPrint('Moving unreadable ${file.path} aside failed, deleting. $e');
+      try {
+        await file.delete();
+      } on FileSystemException catch (e) {
+        debugPrint('Deleting unreadable ${file.path} failed. $e');
+      }
+      return;
+    }
+    try {
+      final prefix = '${path.basename(file.path)}.corrupt-';
+      final kept = file.parent
+          .listSync(followLinks: false)
+          .whereType<File>()
+          .where((f) => path.basename(f.path).startsWith(prefix))
+          .toList()
+        ..sort(
+          (a, b) => int.parse(path.basename(b.path).substring(prefix.length))
+              .compareTo(
+            int.parse(path.basename(a.path).substring(prefix.length)),
+          ),
+        );
+      for (final old in kept.skip(keptCorruptFiles)) {
+        await old.delete();
+      }
+    } on Object catch (e) {
+      debugPrint('Pruning unreadable files failed. $e');
+    }
   }
 
   @override
@@ -415,17 +605,15 @@ class DpapiJsonFileMapStorage extends MapStorage {
       });
     } on FormatException catch (e) {
       // A file content should be malformed.
-      debugPrint(
-        'Failed to decrypt data: $e Delete corrupt file: ${file.path}',
-      );
-      await file.delete();
+      debugPrint('Failed to decrypt data: $e File: ${file.path}');
+      await quarantineCorruptFile(file);
       rethrow;
     } on WindowsException catch (e) {
-      // A file content should be malformed.
-      debugPrint(
-        'Failed to decrypt data: $e Delete corrupt file: ${file.path}',
-      );
-      await file.delete();
+      debugPrint('Failed to decrypt data: $e File: ${file.path}');
+      // Out of memory says nothing about the file; keep it.
+      if (e.hr != ERROR_OUTOFMEMORY.toHRESULT()) {
+        await quarantineCorruptFile(file);
+      }
       rethrow;
     }
 
@@ -434,19 +622,14 @@ class DpapiJsonFileMapStorage extends MapStorage {
       decoded = jsonDecode(plainText);
     } on FormatException catch (e) {
       // A file content should be malformed.
-      debugPrint(
-        'Failed to parse JSON: $e Delete corrupt file: ${file.path}',
-      );
-      await file.delete();
+      debugPrint('Failed to parse JSON: $e File: ${file.path}');
+      await quarantineCorruptFile(file);
       rethrow;
     }
 
     if (decoded is! Map) {
-      debugPrint(
-        'Failed to parse JSON: Not an object. Delete corrupt file: '
-        '${file.path}',
-      );
-      await file.delete();
+      debugPrint('Failed to parse JSON: Not an object. File: ${file.path}');
+      await quarantineCorruptFile(file);
       throw const FormatException('JSON is not an object.');
     }
 
@@ -503,25 +686,12 @@ class DpapiJsonFileMapStorage extends MapStorage {
       }
 
       try {
-        final encryptedText = encryptedTextBlob.ref.pbData
-            .asTypedList(encryptedTextBlob.ref.cbData);
-
-        // Loop to handle race condition.
-        while (true) {
-          try {
-            await (await file.create(recursive: true))
-                .writeAsBytes(encryptedText, flush: true);
-            // If success, finish loop.
-            break;
-          } on FileSystemException catch (e) {
-            // Another process has been deleted a file or parent directory
-            // since previous File.create() call.
-            // We will retry writing.
-            debugPrint(
-              'Reading file has been deleted by another process. $e',
-            );
-          }
-        }
+        // Copy out of the DPAPI buffer, which is freed below.
+        final encryptedText = Uint8List.fromList(
+          encryptedTextBlob.ref.pbData
+              .asTypedList(encryptedTextBlob.ref.cbData),
+        );
+        await writeAtomically(file, encryptedText);
       } finally {
         if (encryptedTextBlob.ref.pbData.address != NULL) {
           final Win32Result(value: localFreeResult, error: localFreeError) =

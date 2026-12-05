@@ -39,6 +39,8 @@ void main() {
           .where(
             (f) =>
                 path.basename(f.path) == encryptedJsonFileName ||
+                // Temp files and quarantined unreadable files.
+                path.basename(f.path).startsWith('$encryptedJsonFileName.') ||
                 f.path.endsWith('.secure'),
           )
           .forEach((f) => f.deleteSync());
@@ -1300,6 +1302,39 @@ void main() {
       return File(path.join(dir.path, encryptedJsonFileName));
     }
 
+    // load() moves an unreadable file aside instead of deleting it.
+    void expectQuarantined(File file, List<int> bytes) {
+      expect(file.existsSync(), isFalse);
+      final aside = file.parent
+          .listSync()
+          .whereType<File>()
+          .where(
+            (f) => path
+                .basename(f.path)
+                .startsWith('$encryptedJsonFileName.corrupt-'),
+          )
+          .toList();
+      expect(aside, hasLength(1));
+      expect(aside.single.readAsBytesSync(), bytes);
+    }
+
+    test(
+      'save - replaces the file and leaves no temp file',
+      () => withFfi(() async {
+        final file = await storageFile();
+        final storage = DpapiJsonFileMapStorage();
+        await storage.save({'a': '1'}, {});
+        await storage.save({'a': '2', 'b': '3'}, {});
+        expect(await storage.load({}), {'a': '2', 'b': '3'});
+        expect(
+          file.parent.listSync().where(
+                (f) => path.basename(f.path).endsWith('.tmp'),
+              ),
+          isEmpty,
+        );
+      }),
+    );
+
     test(
       'load - throws WindowsException for corrupted (non-DPAPI) file content',
       () => withFfi(() async {
@@ -1307,18 +1342,15 @@ void main() {
         try {
           await file.create(recursive: true);
           // Write raw garbage bytes — CryptUnprotectData will fail.
-          await file.writeAsBytes(
-            Uint8List.fromList([0x00, 0x01, 0x02, 0x03, 0x04]),
-            flush: true,
-          );
+          final bytes = Uint8List.fromList([0x00, 0x01, 0x02, 0x03, 0x04]);
+          await file.writeAsBytes(bytes, flush: true);
 
           final storage = DpapiJsonFileMapStorage();
           await expectLater(
             storage.load({}),
             throwsA(isA<WindowsException>()),
           );
-          // load() deletes the corrupt file on WindowsException.
-          expect(file.existsSync(), isFalse);
+          expectQuarantined(file, bytes);
         } finally {
           if (file.existsSync()) await file.delete();
         }
@@ -1333,15 +1365,12 @@ void main() {
           await file.create(recursive: true);
           // Encrypt raw bytes that are not valid UTF-8 — CryptUnprotectData
           // decrypts them successfully, but utf8.decoder.convert throws.
-          await file.writeAsBytes(
-            _dpApiEncrypt(Uint8List.fromList([0xFF, 0xFE, 0x00])),
-            flush: true,
-          );
+          final bytes = _dpApiEncrypt(Uint8List.fromList([0xFF, 0xFE, 0x00]));
+          await file.writeAsBytes(bytes, flush: true);
 
           final storage = DpapiJsonFileMapStorage();
           await expectLater(storage.load({}), throwsFormatException);
-          // load() deletes the corrupt file on FormatException.
-          expect(file.existsSync(), isFalse);
+          expectQuarantined(file, bytes);
         } finally {
           if (file.existsSync()) await file.delete();
         }
@@ -1354,15 +1383,12 @@ void main() {
         final file = await storageFile();
         try {
           await file.create(recursive: true);
-          await file.writeAsBytes(
-            _dpApiEncrypt(utf8.encode('not-valid-json')),
-            flush: true,
-          );
+          final bytes = _dpApiEncrypt(utf8.encode('not-valid-json'));
+          await file.writeAsBytes(bytes, flush: true);
 
           final storage = DpapiJsonFileMapStorage();
           await expectLater(storage.load({}), throwsFormatException);
-          // load() deletes the corrupt file on FormatException.
-          expect(file.existsSync(), isFalse);
+          expectQuarantined(file, bytes);
         } finally {
           if (file.existsSync()) await file.delete();
         }
@@ -1376,15 +1402,12 @@ void main() {
         try {
           await file.create(recursive: true);
           // Encrypt a JSON array — decrypts fine but is not a Map.
-          await file.writeAsBytes(
-            _dpApiEncrypt(utf8.encode('[1, 2, 3]')),
-            flush: true,
-          );
+          final bytes = _dpApiEncrypt(utf8.encode('[1, 2, 3]'));
+          await file.writeAsBytes(bytes, flush: true);
 
           final storage = DpapiJsonFileMapStorage();
           await expectLater(storage.load({}), throwsFormatException);
-          // load() deletes the corrupt file on the non-Map check.
-          expect(file.existsSync(), isFalse);
+          expectQuarantined(file, bytes);
         } finally {
           if (file.existsSync()) await file.delete();
         }

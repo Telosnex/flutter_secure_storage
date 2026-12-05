@@ -3,6 +3,7 @@ package com.it_nomads.fluttersecurestorage.ciphers;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.util.Log;
 
 import com.it_nomads.fluttersecurestorage.FlutterSecureStorageConfig;
 import com.it_nomads.fluttersecurestorage.NamespacedConfigSource;
@@ -10,6 +11,7 @@ import com.it_nomads.fluttersecurestorage.NamespacedConfigSource;
 import javax.crypto.Cipher;
 
 public class StorageCipherFactory {
+    private static final String TAG = "StorageCipherFactory";
     private static final String ELEMENT_PREFERENCES_ALGORITHM_PREFIX = "FlutterSecureSAlgorithm";
     private static final String ELEMENT_PREFERENCES_ALGORITHM_KEY = ELEMENT_PREFERENCES_ALGORITHM_PREFIX + "Key";
     private static final String ELEMENT_PREFERENCES_ALGORITHM_STORAGE = ELEMENT_PREFERENCES_ALGORITHM_PREFIX + "Storage";
@@ -51,7 +53,11 @@ public class StorageCipherFactory {
             if (!config.shouldMigrateWithBackup()) {
                 final SharedPreferences.Editor source = configSource.edit();
                 storeCurrentAlgorithms(source);
-                source.apply();
+                // A lost marker is written again on the next start, so a
+                // failed commit is not an error here.
+                if (!source.commit()) {
+                    Log.w(TAG, "Could not save algorithm markers");
+                }
             }
         }
     }
