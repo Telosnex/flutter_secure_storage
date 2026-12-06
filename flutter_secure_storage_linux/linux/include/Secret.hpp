@@ -1,5 +1,6 @@
 #include "FHashTable.hpp"
 #include "json.hpp"
+#include <atomic>
 #include <gio/gio.h>
 #include <libsecret/secret.h>
 #include <memory>
@@ -340,6 +341,10 @@ private:
   // shouldSkipKeyringWarmup): that backend has no collections to alias or lock,
   // so the guards below don't apply, and secret_password_lookupv_sync /
   // storev_sync still surface a locked backing store as KeyringLocked.
+  //
+  // With a locked collection this blocks until the user answers the unlock
+  // dialog, so it, and every public method that calls it, must not run on the
+  // GTK thread. The plugin runs them on its worker thread.
   bool warmupKeyring() {
     if (shouldSkipKeyringWarmup()) {
       return true;
@@ -419,9 +424,10 @@ private:
     return true;
   }
 
-  // Shared by every SecretStorage in the process.
-  static bool &unlockDeclined() {
-    static bool declined = false;
+  // Shared by every SecretStorage in the process. The plugin uses it from one
+  // worker thread at a time; atomic so that other callers are safe too.
+  static std::atomic<bool> &unlockDeclined() {
+    static std::atomic<bool> declined(false);
     return declined;
   }
 
