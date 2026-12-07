@@ -1,6 +1,7 @@
 #include "FHashTable.hpp"
 #include "json.hpp"
 #include <atomic>
+#include <cstring>
 #include <gio/gio.h>
 #include <libsecret/secret.h>
 #include <memory>
@@ -413,15 +414,64 @@ private:
     if (unlocked_out) {
       g_list_free_full(unlocked_out, g_object_unref);
     }
+    const bool still_locked = n > 0 && collectionLockedNow(collection);
     g_object_unref(collection);
     g_object_unref(service);
 
-    if (n == 0) {
+    if (!unlockAnswerUnlocked(n, still_locked)) {
       unlockDeclined() = true;
       throw LibsecretError("KeyringLocked", "KeyringLocked");
     }
 
     return true;
+  }
+
+public:
+  // Whether an Unlock call unlocked the collection. `count` is what
+  // secret_service_unlock_sync returned: the number of paths the service
+  // answered with, or -1 on an error. KWallet answers a cancelled prompt
+  // with the path "/", so the count is 1 although nothing was unlocked.
+  // `stillLocked` is the collection's Locked property, read afterwards.
+  // Without this check the next lookup asked to unlock the item, a second
+  // prompt (TEL-3230).
+  static bool unlockAnswerUnlocked(gint count, bool stillLocked) {
+    return count > 0 && !stillLocked;
+  }
+
+  // Whether a lookup or store failed because the user cancelled an unlock
+  // prompt. In a Snap or Flatpak (Secret portal), libsecret reports "user
+  // interaction cancelled" or "user interaction failed". KWallet answers a
+  // cancelled item unlock with the path "/", and libsecret then fails to
+  // load it: "Can't find item at path /".
+  static bool isCancelledUnlockMessage(const char *message) {
+    if (message == nullptr) {
+      return false;
+    }
+    return strstr(message, "user interaction") != nullptr ||
+           g_str_has_suffix(message, " path /");
+  }
+
+private:
+  // The collection's Locked property as the service reports it now. libsecret
+  // updates its cached copy only for the paths the service answered with, so
+  // the cache cannot tell a cancelled prompt from an unlock that was answered
+  // with another path for the same collection. On an error, report locked.
+  static bool collectionLockedNow(SecretCollection *collection) {
+    GDBusProxy *proxy = G_DBUS_PROXY(collection);
+    g_autoptr(GError) err = nullptr;
+    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+        g_dbus_proxy_get_connection(proxy), g_dbus_proxy_get_name(proxy),
+        g_dbus_proxy_get_object_path(proxy), "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", "org.freedesktop.Secret.Collection", "Locked"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, -1, nullptr, &err);
+    if (reply == nullptr) {
+      return true;
+    }
+    g_autoptr(GVariant) locked = nullptr;
+    g_variant_get(reply, "(v)", &locked);
+    return !g_variant_is_of_type(locked, G_VARIANT_TYPE_BOOLEAN) ||
+           g_variant_get_boolean(locked);
   }
 
   // Shared by every SecretStorage in the process. The plugin uses it from one
@@ -431,14 +481,12 @@ private:
     return declined;
   }
 
-  // In a Snap or Flatpak the Simple API reads through the Secret portal
-  // (file backend). When the user cancels the desktop's unlock dialog,
-  // libsecret reports "user interaction cancelled" or
-  // "user interaction failed", and asks again on the next call. Treat that
-  // like the direct path's refused unlock: remember it, report KeyringLocked.
+  // A lookup or store can show an unlock prompt of its own: through the
+  // Secret portal (Snap, Flatpak), or for a locked item. When the user
+  // cancels it, libsecret would ask again on the next call. Treat that like
+  // a refused collection unlock: remember it, report KeyringLocked.
   static void noteUnlockDeclined(GError *err) {
-    if (err != nullptr && err->message != nullptr &&
-        strstr(err->message, "user interaction") != nullptr) {
+    if (err != nullptr && isCancelledUnlockMessage(err->message)) {
       unlockDeclined() = true;
       throw LibsecretError("KeyringLocked", "KeyringLocked");
     }
