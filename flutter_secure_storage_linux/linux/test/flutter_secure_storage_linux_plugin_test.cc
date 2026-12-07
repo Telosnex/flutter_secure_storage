@@ -216,6 +216,39 @@ TEST_F(ShouldSkipKeyringWarmupTest, OtherSecretBackendRunsWarmup) {
                                        false));
 }
 
+// KWallet answers a cancelled unlock prompt with the path "/": one path
+// back, but the collection is still locked (TEL-3230).
+TEST(UnlockAnswerTest, CountedPathWithCollectionStillLockedIsDeclined) {
+  EXPECT_FALSE(SecretStorage::unlockAnswerUnlocked(1, true));
+}
+
+TEST(UnlockAnswerTest, NoPathOrErrorIsDeclined) {
+  EXPECT_FALSE(SecretStorage::unlockAnswerUnlocked(0, true));
+  EXPECT_FALSE(SecretStorage::unlockAnswerUnlocked(0, false));
+  EXPECT_FALSE(SecretStorage::unlockAnswerUnlocked(-1, false));
+}
+
+TEST(UnlockAnswerTest, UnlockedCollectionIsAccepted) {
+  EXPECT_TRUE(SecretStorage::unlockAnswerUnlocked(1, false));
+}
+
+TEST(CancelledUnlockMessageTest, RecognizesCancelledPrompts) {
+  EXPECT_TRUE(SecretStorage::isCancelledUnlockMessage(
+      "secret_password_lookupv_sync: Can't find item at path /"));
+  EXPECT_TRUE(SecretStorage::isCancelledUnlockMessage(
+      "secret_password_lookupv_sync: user interaction cancelled"));
+  EXPECT_TRUE(SecretStorage::isCancelledUnlockMessage("user interaction failed"));
+}
+
+TEST(CancelledUnlockMessageTest, OtherErrorsAreNotCancelledPrompts) {
+  EXPECT_FALSE(SecretStorage::isCancelledUnlockMessage(nullptr));
+  EXPECT_FALSE(SecretStorage::isCancelledUnlockMessage(""));
+  EXPECT_FALSE(SecretStorage::isCancelledUnlockMessage(
+      "Can't find item at path /org/freedesktop/secrets/collection/login/1"));
+  EXPECT_FALSE(SecretStorage::isCancelledUnlockMessage(
+      "The name org.freedesktop.secrets was not provided by any .service files"));
+}
+
 // setLabel() used to leave the_schema.name pointing at label's old buffer.
 // A short initial label fits small-string optimization; relabeling to
 // something long enough to force a heap allocation used to leave the
