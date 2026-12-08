@@ -2,6 +2,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -314,6 +315,160 @@ TEST_F(SchemaMigrationTest, SkipsMigrationOnceCurrentSchemaHasAnyData) {
 
 TEST_F(SchemaMigrationTest, NoLegacyDataIsNoOp) {
   EXPECT_EQ(current_->getItem("missing"), "");
+}
+
+// KDE bug 514194: ksecretd before KDE Frameworks 6.25 sometimes derives a
+// different session key from libsecret's, or refuses libsecret's key.
+TEST(BadSessionErrorTest, RecognizesKsecretdSessionErrors) {
+  g_autoptr(GError) invalidArgs = g_error_new_literal(
+      G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+      "Client public key size is invalid");
+  g_autoptr(GError) unknownObject = g_error_new_literal(
+      G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT, "Can't find session /s/1");
+  // org.freedesktop.DBus.Error.InvalidObjectPath has no GDBus code.
+  g_autoptr(GError) invalidPath = g_error_new_literal(
+      G_IO_ERROR, G_IO_ERROR_DBUS_ERROR, "Can't find session /s/1");
+  EXPECT_TRUE(isBadSessionError(invalidArgs));
+  EXPECT_TRUE(isBadSessionError(unknownObject));
+  EXPECT_TRUE(isBadSessionError(invalidPath));
+}
+
+TEST(BadSessionErrorTest, OtherErrorsAreNotSessionErrors) {
+  g_autoptr(GError) locked = g_error_new_literal(
+      SECRET_ERROR, SECRET_ERROR_IS_LOCKED, "Cannot get secret of a locked object");
+  g_autoptr(GError) noService = g_error_new_literal(
+      G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN,
+      "The name org.freedesktop.secrets was not provided by any .service files");
+  g_autoptr(GError) timeout =
+      g_error_new_literal(G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "Timeout");
+  EXPECT_FALSE(isBadSessionError(nullptr));
+  EXPECT_FALSE(isBadSessionError(locked));
+  EXPECT_FALSE(isBadSessionError(noService));
+  EXPECT_FALSE(isBadSessionError(timeout));
+}
+
+TEST(RetryOnBadSessionTest, RetriesWithANewSession) {
+  int runs = 0;
+  int reconnects = 0;
+  const int result = retryOnBadSession(
+      [&] {
+        if (++runs < 3) {
+          throw BadSessionError("SecretUnreadable", "bad session");
+        }
+        return 42;
+      },
+      [&] { ++reconnects; });
+  EXPECT_EQ(result, 42);
+  EXPECT_EQ(runs, 3);
+  EXPECT_EQ(reconnects, 2);
+}
+
+TEST(RetryOnBadSessionTest, GivesUpAfterThreeAttempts) {
+  int runs = 0;
+  int reconnects = 0;
+  try {
+    retryOnBadSession(
+        [&] {
+          ++runs;
+          throw BadSessionError("SecretUnreadable", "bad session");
+        },
+        [&] { ++reconnects; });
+    FAIL() << "expected an exception";
+  } catch (const BadSessionError &) {
+    FAIL() << "an outer retry would run it again";
+  } catch (const LibsecretError &e) {
+    EXPECT_STREQ(e.code(), "SecretUnreadable");
+    EXPECT_STREQ(e.what(), "bad session");
+  }
+  EXPECT_EQ(runs, kSessionAttempts);
+  // The last reconnect gives the app's next call a new session.
+  EXPECT_EQ(reconnects, kSessionAttempts);
+}
+
+TEST(RetryOnBadSessionTest, OtherErrorsAreNotRetried) {
+  int runs = 0;
+  int reconnects = 0;
+  EXPECT_THROW(retryOnBadSession(
+                   [&] {
+                     ++runs;
+                     throw LibsecretError("KeyringLocked", "KeyringLocked");
+                   },
+                   [&] { ++reconnects; }),
+               LibsecretError);
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(reconnects, 0);
+}
+
+TEST_F(SecretStorageTest, WorksAfterTheSessionIsDropped) {
+  ASSERT_TRUE(storage_->addItem("k", "v"));
+  secret_service_disconnect();
+  EXPECT_EQ(storage_->getItem("k"), "v");
+  ASSERT_TRUE(storage_->addItem("k2", "v2"));
+  secret_service_disconnect();
+  EXPECT_EQ(storage_->getItem("k"), "v");
+  EXPECT_EQ(storage_->getItem("k2"), "v2");
+}
+
+// A value that did not decrypt (KDE bug 514194) comes back from the lookup
+// as NULL, or as garbage when the padding happened to be valid. This stores
+// bytes that are not JSON; gnome-keyring returns them as text, so these tests
+// take the garbage path. The NULL path needs KWallet (the TEL-3278 stress
+// check in the Telosnex repo).
+class UnreadableItemTest : public SecretStorageTest {
+ protected:
+  void SetUp() override {
+    if (shouldSkipKeyringWarmup()) {
+      GTEST_SKIP() << "needs the Secret Service backend";
+    }
+    SecretStorageTest::SetUp();
+    const SecretSchema schema = {
+        storage_->getSchemaName(),
+        SECRET_SCHEMA_NONE,
+        {{"account", SECRET_SCHEMA_ATTRIBUTE_STRING}},
+    };
+    g_autoptr(GError) err = nullptr;
+    g_autoptr(SecretService) service =
+        secret_service_get_sync(SECRET_SERVICE_OPEN_SESSION, nullptr, &err);
+    ASSERT_NE(service, nullptr) << err->message;
+    g_autoptr(GHashTable) attributes =
+        g_hash_table_new(g_str_hash, g_str_equal);
+    g_hash_table_insert(attributes, (gpointer) "account",
+                        (gpointer) "fss_native_test.secureStorage");
+    g_autoptr(SecretValue) value =
+        secret_value_new("\xff\xfe", 2, "application/octet-stream");
+    ASSERT_TRUE(secret_service_store_sync(service, &schema, attributes,
+                                          SECRET_COLLECTION_DEFAULT,
+                                          storage_->getLabel(), value, nullptr,
+                                          &err))
+        << err->message;
+  }
+
+  void expectUnreadable(const std::function<void()> &op) {
+    try {
+      op();
+      FAIL() << "expected SecretUnreadable";
+    } catch (const LibsecretError &e) {
+      EXPECT_STREQ(e.code(), "SecretUnreadable") << e.what();
+    }
+  }
+};
+
+TEST_F(UnreadableItemTest, ReadFailsInsteadOfReturningNoData) {
+  expectUnreadable([&] { storage_->readFromKeyring(); });
+  expectUnreadable([&] { storage_->getItem("k"); });
+}
+
+TEST_F(UnreadableItemTest, WriteDoesNotStoreOverIt) {
+  expectUnreadable([&] { storage_->addItem("k", "v"); });
+  expectUnreadable([&] { storage_->deleteItem("k"); });
+}
+
+// "Start fresh" in an app: deleteAll stores an empty object without reading.
+TEST_F(UnreadableItemTest, DeleteAllReplacesIt) {
+  ASSERT_TRUE(storage_->deleteKeyring());
+  EXPECT_TRUE(storage_->readFromKeyring().empty());
+  ASSERT_TRUE(storage_->addItem("k", "v"));
+  EXPECT_EQ(storage_->getItem("k"), "v");
 }
 
 }  // namespace test

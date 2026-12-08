@@ -141,6 +141,77 @@ public:
   const char *code() const { return error_code.c_str(); }
 };
 
+// A failure that a new Secret Service session can fix.
+//
+// libsecret encrypts each secret with a key that the client and the service
+// derive from a Diffie-Hellman exchange when the session opens. KWallet's
+// ksecretd before KDE Frameworks 6.25 gets the exchange wrong for some keys
+// (KDE bug 514194, fixed by kwallet commit 307db626):
+//
+// - When the shared secret starts with a zero byte, ksecretd derives a
+//   different key. A lookup then returns NULL without an error: libsecret
+//   cannot decrypt the value, and drops it. A store fails with "Can't find
+//   session", because ksecretd cannot decrypt the secret.
+// - When the client's public key starts with a zero byte, libsecret sends
+//   127 bytes, and ksecretd refuses to open the session: "Client public key
+//   size is invalid".
+//
+// Each happens for about 1 session in 256. libsecret keeps one session per
+// process, so without a new session every read and write in the process
+// fails. See retryOnBadSession.
+class BadSessionError : public LibsecretError {
+public:
+  using LibsecretError::LibsecretError;
+};
+
+// Whether a libsecret error can come from a bad session (BadSessionError).
+// ksecretd answers with InvalidArgs (session refused), InvalidObjectPath
+// ("Can't find session", from CreateItem), or UnknownObject ("Can't find
+// session", from GetSecret). GDBus has no code for InvalidObjectPath, so it
+// arrives as G_IO_ERROR_DBUS_ERROR. Retrying any of these is safe: a store
+// replaces the item, and the service rejected the call before it changed
+// anything.
+inline bool isBadSessionError(const GError *error) {
+  return g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS) ||
+         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_OBJECT) ||
+         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_DBUS_ERROR);
+}
+
+[[noreturn]] inline void throwSecretError(const char *context,
+                                          const GError *error) {
+  if (isBadSessionError(error)) {
+    throw BadSessionError(context, error);
+  }
+  throw LibsecretError(context, error);
+}
+
+// Attempts per operation. A session is bad about 1 time in 128, so three
+// bad sessions in a row are about 1 in 2 million.
+inline constexpr int kSessionAttempts = 3;
+
+// Runs op. After a BadSessionError, calls reconnect (which drops the
+// session) and runs op again, up to `attempts` times in all. Then it throws
+// the last error as a LibsecretError, so that an outer retry does not
+// multiply the attempts. The session is dropped then too: the app's next
+// call (for example "Try again") gets a new one.
+template <typename Op, typename Reconnect>
+auto retryOnBadSession(Op op, Reconnect reconnect,
+                       int attempts = kSessionAttempts) -> decltype(op()) {
+  for (int attempt = 1;; ++attempt) {
+    try {
+      return op();
+    } catch (const BadSessionError &e) {
+      reconnect();
+      if (attempt >= attempts) {
+        throw LibsecretError(e.code(), e.what());
+      }
+      g_message("flutter_secure_storage: %s; retrying with a new Secret "
+                "Service session (attempt %d of %d)",
+                e.what(), attempt + 1, attempts);
+    }
+  }
+}
+
 class SecretStorage {
   FHashTable m_attributes;
   std::string label;
@@ -170,9 +241,12 @@ public:
   }
 
   bool addItem(const char *key, const char *value) {
-    nlohmann::json root = readFromKeyring();
-    root[key] = value;
-    return storeToKeyring(root);
+    return withSessionRetry([&] {
+      bool found = false;
+      nlohmann::json root = readOnce(&found);
+      root[key] = value;
+      return storeOnce(root, /*verify=*/!found);
+    });
   }
 
   std::string getItem(const char *key) {
@@ -187,22 +261,49 @@ public:
   }
 
   void deleteItem(const char *key) {
-    nlohmann::json root = readFromKeyring();
-    if (!root.is_object() || !root.contains(key)) {
-      return;
-    }
-    root.erase(key);
-    storeToKeyring(root);
+    withSessionRetry([&] {
+      nlohmann::json root = readOnce();
+      if (!root.is_object() || !root.contains(key)) {
+        return;
+      }
+      root.erase(key);
+      storeOnce(root, /*verify=*/false);
+    });
   }
 
   bool deleteKeyring() {
-    if (!warmupKeyring()) {
-      return true;
-    }
-    return this->storeToKeyring(nlohmann::json::object());
+    return withSessionRetry([&] {
+      if (!warmupKeyring()) {
+        return true;
+      }
+      return storeOnce(nlohmann::json::object(), /*verify=*/false);
+    });
   }
 
   bool storeToKeyring(nlohmann::json value) {
+    return withSessionRetry(
+        [&] { return storeOnce(value, /*verify=*/false); });
+  }
+
+  nlohmann::json readFromKeyring() {
+    return withSessionRetry([&] { return readOnce(); });
+  }
+
+private:
+  // Retries op with a new session after a BadSessionError.
+  template <typename Op> static auto withSessionRetry(Op op) -> decltype(op()) {
+    // Drops libsecret's default service and its session, also the one that
+    // the Simple API (secret_password_*) uses. The next call opens a new one.
+    return retryOnBadSession(op, [] { secret_service_disconnect(); });
+  }
+
+  // verify: read the value back after storing it. Use it when the store
+  // creates the item. When ksecretd's key is wrong but the secret still
+  // decrypts with valid padding (1 bad session in 256), ksecretd stores
+  // garbage. Over an existing item the read before the store finds the bad
+  // session first. Not for every store: with matching items in other
+  // collections, the lookup can return another item than the one stored.
+  bool storeOnce(const nlohmann::json &value, bool verify) {
     failIfUnlockDeclined();
     const std::string output = value.dump();
     g_autoptr(GError) err = nullptr;
@@ -212,14 +313,34 @@ public:
 
     if (err) {
       noteUnlockDeclined(err);
-      throw LibsecretError("secret_password_storev_sync", err);
+      throwSecretError("secret_password_storev_sync", err);
+    }
+
+    // The file backend has no session to go wrong.
+    if (verify && !shouldSkipKeyringWarmup()) {
+      g_autoptr(GError) readErr = nullptr;
+      secret_autofree gchar *stored = secret_password_lookupv_sync(
+          &the_schema, m_attributes.getGHashTable(), nullptr, &readErr);
+      if (readErr) {
+        noteUnlockDeclined(readErr);
+        throwSecretError("secret_password_lookupv_sync", readErr);
+      }
+      if (stored == nullptr || output != stored) {
+        throw BadSessionError(
+            "SecretUnreadable",
+            "The stored value does not read back the same: the Secret "
+            "Service session is bad (KDE bug 514194)");
+      }
     }
 
     return result;
   }
 
-  nlohmann::json readFromKeyring() {
+  // found: set to whether an item for this app exists under the current
+  // schema.
+  nlohmann::json readOnce(bool *found = nullptr) {
     nlohmann::json value = nlohmann::json::object();
+    bool haveItem = false;
 
     if (warmupKeyring()) {
       failIfUnlockDeclined();
@@ -229,10 +350,26 @@ public:
 
       if (err) {
         noteUnlockDeclined(err);
-        throw LibsecretError("secret_password_lookupv_sync", err);
+        throwSecretError("secret_password_lookupv_sync", err);
       }
-      if(result != NULL && strcmp(result, "") != 0){
-        value = nlohmann::json::parse(result);
+      if (result != NULL) {
+        haveItem = true;
+        if (strcmp(result, "") != 0) {
+          try {
+            value = nlohmann::json::parse(result);
+          } catch (const nlohmann::json::parse_error &) {
+            // libsecret does not check text/plain values: a secret that
+            // decrypted with the wrong key can come back as garbage.
+            throw BadSessionError(
+                "SecretUnreadable",
+                "The stored value is not JSON: the Secret Service session "
+                "may be bad (KDE bug 514194)");
+          }
+        }
+      } else if (!shouldSkipKeyringWarmup()) {
+        // NULL is also what an item that did not decrypt looks like. Never
+        // report that as "no data": a write would then store over it.
+        failIfItemNotRead();
       }
     }
     // warmupKeyring() returning false (no default collection, nothing
@@ -243,13 +380,57 @@ public:
     // older, incorrect schema value and bring it forward. Once anything has
     // been written under the current schema this is skipped for good.
     if (value.empty()) {
-      migrateLegacySchemaData(value);
+      migrateLegacySchemaData(value, /*createsItem=*/!haveItem);
     }
 
+    if (found != nullptr) {
+      *found = haveItem;
+    }
     return value;
   }
 
-private:
+  // Called when the lookup returned no value. Throws if an item for this app
+  // is there anyway: BadSessionError for an unlocked item (its secret did not
+  // decrypt), KeyringLocked for a locked one (the lookup could not unlock
+  // it). Without an item, this is a fresh profile.
+  void failIfItemNotRead() {
+    g_autoptr(GError) err = nullptr;
+    // No session needed: a search sends no secrets.
+    SecretService *service =
+        secret_service_get_sync(SECRET_SERVICE_NONE, nullptr, &err);
+    if (!service) {
+      throwSecretError("secret_service_get_sync", err);
+    }
+    GList *items = secret_service_search_sync(
+        service, &the_schema, m_attributes.getGHashTable(), SECRET_SEARCH_ALL,
+        nullptr, &err);
+    g_object_unref(service);
+    if (err) {
+      throwSecretError("secret_service_search_sync", err);
+    }
+    bool unlocked = false;
+    bool locked = false;
+    for (GList *l = items; l != nullptr; l = l->next) {
+      if (secret_item_get_locked(SECRET_ITEM(l->data))) {
+        locked = true;
+      } else {
+        unlocked = true;
+      }
+    }
+    if (items) {
+      g_list_free_full(items, g_object_unref);
+    }
+    if (unlocked) {
+      throw BadSessionError(
+          "SecretUnreadable",
+          "The keyring has an item for this app, but its value did not "
+          "decrypt: the Secret Service session is bad (KDE bug 514194)");
+    }
+    if (locked) {
+      throw LibsecretError("KeyringLocked", "KeyringLocked");
+    }
+  }
+
   // Older builds could end up storing items under a bogus xdg:schema value
   // instead of the intended "<application id>/FlutterSecureStorage". That
   // value depended on std::string's internal layout, so there's no safe way
@@ -261,7 +442,12 @@ private:
   // Best-effort only: every failure path here just returns without
   // migrating rather than throwing, so a problem reaching legacy data never
   // breaks the read that triggered this.
-  void migrateLegacySchemaData(nlohmann::json &current) {
+  //
+  // One exception: an unlocked legacy item whose secret did not load means
+  // a bad session (BadSessionError), not a missing item. Skipping it would
+  // let the next write store under the current schema without its data,
+  // and after that this migration never runs again.
+  void migrateLegacySchemaData(nlohmann::json &current, bool createsItem) {
     // Legacy items were written by the Simple API, so they are in the store
     // that it uses. With the file backend, that store is not the Secret
     // Service.
@@ -301,7 +487,14 @@ private:
 
       SecretValue *secret_value = secret_item_get_secret(item);
       if (secret_value == nullptr) {
-        continue;  // locked, or the search above couldn't load it
+        if (!secret_item_get_locked(item)) {
+          g_list_free_full(items, g_object_unref);
+          throw BadSessionError(
+              "SecretUnreadable",
+              "A legacy item for this app did not decrypt: the Secret "
+              "Service session is bad (KDE bug 514194)");
+        }
+        continue;  // locked
       }
       const gchar *raw = secret_value_get_text(secret_value);
       if (raw != nullptr && raw[0] != '\0') {
@@ -328,7 +521,7 @@ private:
     // Legacy items are left in place: this only copies data forward, it
     // never deletes, so a partial or repeated migration can't lose data.
     if (changed) {
-      storeToKeyring(current);
+      storeOnce(current, /*verify=*/createsItem);
     }
   }
 
@@ -357,7 +550,7 @@ private:
         SECRET_SERVICE_OPEN_SESSION, nullptr, &err);
 
     if (!service) {
-      throw LibsecretError("secret_service_get_sync", err);
+      throwSecretError("secret_service_get_sync", err);
     }
 
     SecretCollection *collection = secret_collection_for_alias_sync(
