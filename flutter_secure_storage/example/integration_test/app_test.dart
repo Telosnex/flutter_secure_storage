@@ -595,6 +595,12 @@ void main() {
 Duration duration = const Duration(milliseconds: 300);
 
 Future<HomePageObject> _setupHomePage(WidgetTester tester) async {
+  // Use the test text input, not the platform's. On the iOS simulator the
+  // real keyboard changes the dialogs' height while it opens and closes, and
+  // a dialog's column then overflowed for a frame (11-09, 11-11, 12-16).
+  // These tests check storage, not the keyboard.
+  tester.testTextInput.register();
+  addTearDown(tester.testTextInput.unregister);
   await tester.pumpWidget(const MaterialApp(home: HomePage()));
   await tester.pumpAndSettle(duration);
   final pageObject = HomePageObject(tester);
@@ -669,9 +675,7 @@ class HomePageObject {
     expect(keyFinder, findsOneWidget, reason: 'Row $index not found');
     final keyWidget = tester.widget<Text>(keyFinder);
 
-    // The dialog opens with the row's key. Typing it again would show the
-    // keyboard, which can leave the dialog too little height: on the iOS
-    // simulator its column overflowed (11-09, 11-11).
+    // The dialog opens with the row's key.
     final textField = find.byKey(const Key('key_field'));
     expect(textField, findsOneWidget);
     expect(
@@ -698,9 +702,7 @@ class HomePageObject {
     expect(keyFinder, findsOneWidget, reason: 'Row $index not found');
     final keyWidget = tester.widget<Text>(keyFinder);
 
-    // The dialog opens with the row's key. Typing it again would show the
-    // keyboard, which can leave the dialog too little height: on the iOS
-    // simulator its column overflowed (11-09, 11-11).
+    // The dialog opens with the row's key.
     final textField = find.byKey(const Key('key_field'));
     expect(textField, findsOneWidget);
     expect(
