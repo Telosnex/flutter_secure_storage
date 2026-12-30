@@ -6,7 +6,7 @@ on:
     # before it is on develop.
     branches: [develop, 'ci/**']
   schedule:
-    - cron: '41 4 * * *'
+    - cron: '43 4 * * *'
   workflow_dispatch:
 
 permissions:
